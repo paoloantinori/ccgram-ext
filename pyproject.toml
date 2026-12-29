@@ -7,6 +7,7 @@ dependencies = [
     "httpx",
     "structlog",
     "python-telegram-bot>=21.2",
+    "backlog-glance",
 ]
 
 [project.entry-points."ccgram.extensions"]
@@ -21,10 +22,14 @@ dev = [
 
 [tool.uv.sources]
 ccgram = { path = "../ccgram" }
+backlog-glance = { path = "../backlog-glance" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["ccgram_ext"]
 
 [build-system]
 requires = ["hatchling"]
