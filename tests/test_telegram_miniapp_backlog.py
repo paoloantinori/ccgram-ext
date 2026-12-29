@@ -14,6 +14,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from ccgram.extensions import MiniappContext
 from ccgram.miniapp.auth import authorize_api_request, sign_token, verify_token
+from telegram.ext import CommandHandler
 
 import ccgram_ext
 import ccgram_ext.telegram_miniapp_backlog as M
@@ -35,6 +36,21 @@ def make_init_data(*, bot_token: str, user_id: int) -> str:
     secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
     h = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
     return urlencode({**params, "hash": h})
+
+
+class _RecordingLogger:
+    def __init__(self):
+        self.warnings = []
+        self.exceptions = []
+
+    def warning(self, event, **kw):
+        self.warnings.append(event)
+
+    def info(self, event, **kw):
+        pass
+
+    def exception(self, event, **kw):
+        self.exceptions.append(kw.get("window_id"))
 
 
 @pytest.fixture
@@ -141,6 +157,34 @@ async def test_data_broken_config_is_null(client, token, init_data, cwd_is, tmp_
     assert r.status == 200 and await r.json() == {"backlog": None}
 
 
+async def test_data_relative_cwd_is_null(client, token, init_data, cwd_is, monkeypatch):
+    monkeypatch.chdir(SAMPLE / "src")  # "." would find the sample backlog
+    cwd_is(".")
+    r = await client.get(
+        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
+    )
+    assert r.status == 200 and await r.json() == {"backlog": None}
+
+
+async def test_data_load_failure_is_a_bare_500(
+    client, token, init_data, cwd_is, monkeypatch
+):
+    def boom(backlog_dir):
+        raise RuntimeError(f"cannot read {backlog_dir}")
+
+    log = _RecordingLogger()
+    monkeypatch.setattr(M, "load", boom)
+    monkeypatch.setattr(M, "logger", log)
+    cwd_is(SAMPLE)
+    r = await client.get(
+        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
+    )
+    body = await r.text()
+    assert r.status == 500 and body == "the backlog could not be loaded"
+    assert "sample" not in body and str(SAMPLE) not in body
+    assert log.exceptions == [WINDOW_ID]
+
+
 async def test_request_cannot_choose_the_path(
     client, token, init_data, cwd_is, tmp_path
 ):
@@ -212,6 +256,13 @@ async def test_command_with_empty_cwd_replies_in_topic(command_env):
     assert command_env.replies == ["This project has no backlog."]
 
 
+async def test_command_with_relative_cwd_replies_in_topic(command_env, monkeypatch):
+    monkeypatch.chdir(SAMPLE / "src")  # "." would find the sample backlog
+    command_env.cwds[WINDOW_ID] = "."
+    await M.backlog_command(command_env.update, SimpleNamespace(bot=_NoSendBot()))
+    assert command_env.replies == ["This project has no backlog."]
+
+
 async def test_command_with_backlog_sends_private_button(command_env):
     command_env.cwds[WINDOW_ID] = str(SAMPLE / "src")
     bot = _RecordingBot()
@@ -232,9 +283,18 @@ def test_button_absent_without_base_url(monkeypatch):
     assert M.build_backlog_button(WINDOW_ID, USER_ID) is None
 
 
-def test_register_survives_an_older_core():
-    api = SimpleNamespace(on=lambda *a: None, register_ptb_handler=lambda *a: None)
+def test_register_survives_an_older_core(monkeypatch):
+    log = _RecordingLogger()
+    monkeypatch.setattr(ccgram_ext, "logger", log)
+    handlers = []
+    api = SimpleNamespace(
+        on=lambda *a: None, register_ptb_handler=lambda h, t: handlers.append(h)
+    )
     ccgram_ext.register(api)  # must not raise
+    assert any(
+        isinstance(h, CommandHandler) and "backlog" in h.commands for h in handlers
+    )
+    assert len(log.warnings) == 1 and "miniapp seam" in log.warnings[0]
 
 
 def test_register_adds_routes_on_a_seam_core():

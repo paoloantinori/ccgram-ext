@@ -80,6 +80,18 @@ style = "ccbot"
 
 `/names` shows the proposed names for every bound topic; `/names apply` executes them (paced 1.5s per rename, sharing Telegram's per-chat editForumTopic bucket). To also stop the core's state-emoji title churn, set `CCGRAM_TOPIC_EMOJI=off` in the bridge environment: that is a fork-side env gate, and with it off the only remaining title writer is `/sync`.
 
+## /backlog
+
+`/backlog` in a bound forum topic sends you, in a private chat, a "Backlog" button that opens a read-only Mini App page with the Backlog.md of the session's project: the nearest `backlog/config.yml` found by walking up from the window's working directory. When the window has no absolute working directory or no backlog is found, the topic gets the reply "This project has no backlog." and nothing is sent. The button exists only when the core Mini App is enabled (`CCGRAM_MINIAPP_BASE_URL`), and the routes need a core that carries the Mini App seam (`register_miniapp_routes`); on an older core the command still registers and the log shows one warning.
+
+Two routes join the core Mini App server. `/backlog/{token}` is the page shell: it checks the signed token only and carries no project data. `/api/backlog/{token}` serves the data: it also requires Telegram's WebApp init data, sent in the `X-Telegram-Init-Data` header, whose user matches the token's user, and it serves only the backlog resolved from the window's working directory, never a path taken from the request. The page itself comes from the messenger-neutral backlog-glance package; the Telegram adapter (theme colors, the WebApp back button, the init data header) is a small script shipped in this package. Nothing writes inside the project directory.
+
+The deploy installs backlog-glance as an explicit third package next to ccgram and this one:
+
+```bash
+uv tool install <ccgram> --force --with <ccgram-ext> --with <backlog-glance>
+```
+
 ## Status
 
 Reactions running in production since August 2026; topic icons ported from the same fork's original implementation (static map, opt-in heuristics, deterministic fallback).

@@ -14,6 +14,7 @@ the window's working directory, never a path taken from the request.
 from __future__ import annotations
 
 import asyncio
+import os
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -54,12 +55,18 @@ def build_backlog_button(window_id: str, user_id: int) -> InlineKeyboardButton |
     return InlineKeyboardButton("Backlog", web_app=WebAppInfo(url=url))
 
 
+def _servable(cwd: str | None) -> str | None:
+    """Return ``cwd`` only when it is absolute.
+
+    A blank or relative cwd would resolve against the bridge's own working
+    directory and could serve an unrelated backlog: nothing to serve.
+    """
+    return cwd if cwd and os.path.isabs(cwd) else None
+
+
 def _window_cwd(window_id: str) -> str | None:
     view = window_query.view_window(window_id)
-    # "" means unset, never "the current dir" (same rule as the seam's window_cwd).
-    if view is None or not view.cwd.strip():
-        return None
-    return view.cwd
+    return _servable(view.cwd if view is not None else None)
 
 
 async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -86,7 +93,7 @@ async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     cwd = _window_cwd(window_id)
-    if cwd is None or find_backlog(cwd) is None:
+    if cwd is None or await asyncio.to_thread(find_backlog, cwd) is None:
         await safe_reply(message, "This project has no backlog.")
         return
 
@@ -145,8 +152,12 @@ def register_routes(app: web.Application, ctx: MiniappContext) -> None:
             )
         except InvalidTokenError:
             return web.Response(status=403, text="invalid or expired token")
-        cwd = ctx.window_cwd(payload.window_id)
-        body = await asyncio.to_thread(_backlog_data, cwd) if cwd else NO_BACKLOG
+        cwd = _servable(ctx.window_cwd(payload.window_id))
+        try:
+            body = await asyncio.to_thread(_backlog_data, cwd) if cwd else NO_BACKLOG
+        except Exception:  # logged here; the body never carries a path
+            logger.exception("backlog load failed", window_id=payload.window_id)
+            return web.Response(status=500, text="the backlog could not be loaded")
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
     app.router.add_get(BACKLOG_PATH, shell)
