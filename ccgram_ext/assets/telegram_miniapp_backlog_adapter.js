@@ -7,6 +7,14 @@
 
   window.BacklogGlanceConfig = { headers: { "X-Telegram-Init-Data": tg.initData || "" } };
 
+  // The launch page's data address ends with the launch prefix; the code that
+  // opened it arrives as the start parameter. Telegram passes it in initData
+  // and, on some clients, only in the query string.
+  var meta = document.querySelector('meta[name="bg-data-url"]');
+  var code = (tg.initDataUnsafe && tg.initDataUnsafe.start_param) ||
+    new URLSearchParams(location.search).get("tgWebAppStartParam") || "";
+  if (meta && /\/launch\/$/.test(meta.content)) meta.content += encodeURIComponent(code);
+
   var theme = tg.themeParams || {};
   var properties = {
     bg_color: "--bg-page",

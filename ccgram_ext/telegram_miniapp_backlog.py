@@ -1,20 +1,33 @@
 """Telegram Mini App view of the session project's Backlog.md (read-only).
 
-``/backlog`` in a bound topic DMs a WebApp button, as core's ``/dashboard``
-does. The page comes from the messenger-neutral ``backlog-glance`` engine;
+``/backlog`` in a bound topic replies in that topic with a button carrying a
+direct link to the bot's Main Mini App (``t.me/<bot>?startapp=<code>``), which
+Telegram opens over the topic itself. A ``web_app`` button would have to go
+to the private chat: the Bot API allows those only there. The bot's Main Mini
+App must be set in BotFather to ``<miniapp base url>/backlog/launch``.
+
+The link carries a short random code, not the signed token: ``startapp``
+takes only letters, digits, ``_`` and ``-``, with a length limit Telegram
+does not document, while the token is about 200 characters with a dot. The
+code maps to the token in memory for the token's lifetime, so a bridge
+restart retires every outstanding link.
+
+Two routes on the core Mini App server: the launch page carries no project
+data; the data route requires a known code and initData matching the user
+the token was minted for, and serves only the backlog found from the
+window's working directory, never a path taken from the request.
+
+The page comes from the messenger-neutral ``backlog-glance`` engine;
 everything Telegram-specific (the command, the routes, the initData check,
 the WebApp adapter script) lives here.
-
-Two routes on the core Mini App server: the shell page checks the path
-token only and carries no project data; the data route also requires
-initData matching the token's user, and serves only the backlog found from
-the window's working directory, never a path taken from the request.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+import time
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -25,10 +38,8 @@ from backlog_glance.page import render
 from ccgram import session_query, window_query
 from ccgram.config import config
 from ccgram.handlers.messaging_pipeline.message_sender import safe_reply
-from ccgram.miniapp.auth import InvalidTokenError, sign_token
-from ccgram.telegram_client import PTBTelegramClient
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
-from telegram.error import Forbidden, TelegramError
+from ccgram.miniapp.auth import DEFAULT_TOKEN_TTL, InvalidTokenError, sign_token
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
 if TYPE_CHECKING:
     from ccgram.extensions import MiniappContext
@@ -36,23 +47,36 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger()
 
-BACKLOG_PATH = "/backlog/{token}"
-BACKLOG_API_PATH = "/api/backlog/{token}"
+LAUNCH_PATH = "/backlog/launch"
+LAUNCH_API_PREFIX = "/api/backlog/launch/"
 INIT_DATA_HEADER = "X-Telegram-Init-Data"
 TELEGRAM_SCRIPT = '<script src="https://telegram.org/js/telegram-web-app.js"></script>'
 NO_BACKLOG = {"backlog": None}
 
 
-def build_backlog_button(window_id: str, user_id: int) -> InlineKeyboardButton | None:
-    """Return the Backlog WebApp button, or None when the Mini App is disabled."""
-    base_url = config.miniapp_base_url
-    if not base_url:
+# code -> (signed token, expiry as epoch seconds). The expiry only drives the
+# pruning: the token carries its own, which ctx.authorize enforces.
+_launch_codes: dict[str, tuple[str, float]] = {}
+
+
+def issue_launch_code(token: str, now: float | None = None) -> str:
+    """Store ``token`` under a new short code and drop the expired ones."""
+    now = time.time() if now is None else now
+    for stale in [c for c, (_, exp) in _launch_codes.items() if exp <= now]:
+        del _launch_codes[stale]
+    code = secrets.token_urlsafe(16)  # 22 characters from A-Z a-z 0-9 _ -
+    _launch_codes[code] = (token, now + DEFAULT_TOKEN_TTL)
+    return code
+
+
+def build_backlog_link(window_id: str, user_id: int, bot_username: str) -> str | None:
+    """Return the direct link that opens the backlog, or None when the Mini App is disabled."""
+    if not config.miniapp_base_url:
         return None
     token = sign_token(
         bot_token=config.telegram_bot_token, window_id=window_id, user_id=user_id
     )
-    url = f"{base_url.rstrip('/')}{BACKLOG_PATH.format(token=token)}"
-    return InlineKeyboardButton("Backlog", web_app=WebAppInfo(url=url))
+    return f"https://t.me/{bot_username}?startapp={issue_launch_code(token)}"
 
 
 def _servable(cwd: str | None) -> str | None:
@@ -70,7 +94,7 @@ def _window_cwd(window_id: str) -> str | None:
 
 
 async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """DM the current bound topic's backlog button to its authorized user."""
+    """Reply in the bound topic with a button that opens its project's backlog."""
     user = update.effective_user
     message = update.message
     chat = update.effective_chat
@@ -87,31 +111,23 @@ async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await safe_reply(message, "❌ This topic is not bound to any session.")
         return
 
-    button = build_backlog_button(window_id, user.id)
-    if button is None:
-        await safe_reply(message, "❌ The Mini App backlog is disabled.")
-        return
-
     cwd = _window_cwd(window_id)
     if cwd is None or await asyncio.to_thread(find_backlog, cwd) is None:
         await safe_reply(message, "This project has no backlog.")
         return
 
-    client = PTBTelegramClient(context.bot)
-    try:
-        await client.send_message(
-            chat_id=user.id,
-            text="Open the backlog for this session:",
-            reply_markup=InlineKeyboardMarkup([[button]]),
-        )
-    except Forbidden:
-        await safe_reply(
-            message,
-            "❌ I can't message you privately yet. Start a private chat with me "
-            "using /start, then retry /backlog.",
-        )
-    except TelegramError:
-        await safe_reply(message, "❌ The backlog send failed. Please retry /backlog.")
+    # Last, so a link code is minted only for a reply that carries it.
+    link = build_backlog_link(window_id, user.id, context.bot.username)
+    if link is None:
+        await safe_reply(message, "❌ The Mini App backlog is disabled.")
+        return
+
+    button = InlineKeyboardButton("Open the backlog", url=link)
+    await safe_reply(
+        message,
+        "Backlog of this session (the link works for an hour):",
+        reply_markup=InlineKeyboardMarkup([[button]]),
+    )
 
 
 def _backlog_data(cwd: str) -> dict:
@@ -126,32 +142,33 @@ def _backlog_data(cwd: str) -> dict:
 
 
 def register_routes(app: web.Application, ctx: MiniappContext) -> None:
-    """Add the shell and data routes to the Mini App server."""
+    """Add the launch and data routes to the Mini App server."""
     # Everything that can fail runs before the first route is added.
     adapter = (
         files(__package__) / "assets" / "telegram_miniapp_backlog_adapter.js"
     ).read_text(encoding="utf-8")
     head_extra = f"{TELEGRAM_SCRIPT}\n<script>{adapter}</script>"
 
-    async def shell(request: web.Request) -> web.Response:
-        token = request.match_info["token"]
-        try:
-            ctx.verify_token(token)
-        except InvalidTokenError:
-            return web.Response(status=403, text="invalid or expired token")
-        page = render(
-            data_url=BACKLOG_API_PATH.format(token=token), head_extra=head_extra
+    # Empty for the adapter to complete with the start parameter in the browser.
+    launch_page = render(data_url=LAUNCH_API_PREFIX, head_extra=head_extra)
+
+    async def launch(request: web.Request) -> web.Response:
+        return web.Response(
+            text=launch_page,
+            content_type="text/html",
+            headers={"Cache-Control": "no-store"},
         )
-        return web.Response(text=page, content_type="text/html")
 
     async def data(request: web.Request) -> web.Response:
-        token = request.match_info["token"]
+        entry = _launch_codes.get(request.match_info["code"])
+        if entry is None:
+            return web.Response(status=403, text="invalid or expired link")
         try:
             payload = ctx.authorize(
-                token, request.headers.get(INIT_DATA_HEADER) or None
+                entry[0], request.headers.get(INIT_DATA_HEADER) or None
             )
         except InvalidTokenError:
-            return web.Response(status=403, text="invalid or expired token")
+            return web.Response(status=403, text="invalid or expired link")
         cwd = _servable(ctx.window_cwd(payload.window_id))
         try:
             body = await asyncio.to_thread(_backlog_data, cwd) if cwd else NO_BACKLOG
@@ -160,5 +177,6 @@ def register_routes(app: web.Application, ctx: MiniappContext) -> None:
             return web.Response(status=500, text="the backlog could not be loaded")
         return web.json_response(body, headers={"Cache-Control": "no-store"})
 
-    app.router.add_get(BACKLOG_PATH, shell)
-    app.router.add_get(BACKLOG_API_PATH, data)
+    app.router.add_get(LAUNCH_PATH, launch)
+    # An empty code still reaches the handler, which refuses it with 403.
+    app.router.add_get(LAUNCH_API_PREFIX + "{code:[^/]*}", data)

@@ -53,6 +53,11 @@ class _RecordingLogger:
         self.exceptions.append(kw.get("window_id"))
 
 
+def api(token):
+    """Data address of a launch link minted for ``token``."""
+    return M.LAUNCH_API_PREFIX + M.issue_launch_code(token)
+
+
 @pytest.fixture
 def token():
     return sign_token(bot_token=BOT_TOKEN, window_id=WINDOW_ID, user_id=USER_ID)
@@ -96,54 +101,70 @@ async def client(cwds):
         yield c
 
 
-async def test_shell_valid_token_has_adapter_and_no_data(client, token):
-    r = await client.get(f"/backlog/{token}")
+async def test_launch_page_has_adapter_and_no_data(client):
+    r = await client.get("/backlog/launch")
     body = await r.text()
     assert (
         r.status == 200 and "telegram-web-app.js" in body and 'id="bg-data"' not in body
     )
-    assert f"/api/backlog/{token}" in body
-    assert "BacklogGlanceConfig" in body
+    assert f'content="{M.LAUNCH_API_PREFIX}"' in body
+    assert "BacklogGlanceConfig" in body and "start_param" in body
 
 
-async def test_shell_bad_token_403(client):
-    assert (await client.get("/backlog/nope")).status == 403
+@pytest.mark.parametrize("code", ["nope", ""])
+async def test_data_unknown_or_empty_code_403(client, init_data, cwd_is, code):
+    cwd_is(SAMPLE)
+    r = await client.get(
+        M.LAUNCH_API_PREFIX + code, headers={"X-Telegram-Init-Data": init_data}
+    )
+    assert r.status == 403
+
+
+async def test_data_expired_link_403(client, token, init_data, cwd_is, monkeypatch):
+    cwd_is(SAMPLE)
+    url = api(token)
+    later = time.time() + M.DEFAULT_TOKEN_TTL + 1
+    monkeypatch.setattr(M.time, "time", lambda: later)
+    r = await client.get(url, headers={"X-Telegram-Init-Data": init_data})
+    assert r.status == 403
+
+
+def test_launch_code_fits_startapp_and_expired_ones_are_dropped():
+    old = M.issue_launch_code("t-old", now=0)
+    new = M.issue_launch_code("t-new", now=M.DEFAULT_TOKEN_TTL + 1)
+    assert len(new) <= 64 and all(c.isalnum() or c in "_-" for c in new)
+    assert old not in M._launch_codes
+    assert M._launch_codes[new][0] == "t-new"
 
 
 async def test_data_requires_init_data(client, token, cwd_is):
     cwd_is(SAMPLE)
-    assert (await client.get(f"/api/backlog/{token}")).status == 403
+    assert (await client.get(api(token))).status == 403
 
 
 async def test_data_wrong_user_403(client, token, init_data_other_user, cwd_is):
     cwd_is(SAMPLE)
     r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data_other_user}
+        api(token), headers={"X-Telegram-Init-Data": init_data_other_user}
     )
     assert r.status == 403
 
 
 async def test_data_from_subdirectory(client, token, init_data, cwd_is):
     cwd_is(SAMPLE / "src" / "deep")
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     assert r.status == 200 and (await r.json())["project_name"] == "sample"
     assert r.headers["Cache-Control"] == "no-store"
 
 
 async def test_data_no_backlog(client, token, init_data, cwd_is, tmp_path):
     cwd_is(tmp_path)
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     assert await r.json() == {"backlog": None}
 
 
 async def test_data_unknown_window_is_null(client, token, init_data):
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     assert r.status == 200 and await r.json() == {"backlog": None}
 
 
@@ -151,18 +172,14 @@ async def test_data_broken_config_is_null(client, token, init_data, cwd_is, tmp_
     (tmp_path / "backlog").mkdir()
     (tmp_path / "backlog" / "config.yml").write_text("- not a mapping\n")
     cwd_is(tmp_path)
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     assert r.status == 200 and await r.json() == {"backlog": None}
 
 
 async def test_data_relative_cwd_is_null(client, token, init_data, cwd_is, monkeypatch):
     monkeypatch.chdir(SAMPLE / "src")  # "." would find the sample backlog
     cwd_is(".")
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     assert r.status == 200 and await r.json() == {"backlog": None}
 
 
@@ -176,9 +193,7 @@ async def test_data_load_failure_is_a_bare_500(
     monkeypatch.setattr(M, "load", boom)
     monkeypatch.setattr(M, "logger", log)
     cwd_is(SAMPLE)
-    r = await client.get(
-        f"/api/backlog/{token}", headers={"X-Telegram-Init-Data": init_data}
-    )
+    r = await client.get(api(token), headers={"X-Telegram-Init-Data": init_data})
     body = await r.text()
     assert r.status == 500 and body == "the backlog could not be loaded"
     assert "sample" not in body and str(SAMPLE) not in body
@@ -190,32 +205,21 @@ async def test_request_cannot_choose_the_path(
 ):
     cwd_is(tmp_path)
     r = await client.get(
-        f"/api/backlog/{token}?dir={SAMPLE}",
+        f"{api(token)}?dir={SAMPLE}",
         headers={"X-Telegram-Init-Data": init_data},
     )
     assert await r.json() == {"backlog": None}
-
-
-class _NoSendBot:
-    async def send_message(self, **kw):  # pragma: no cover
-        raise AssertionError("no private message expected")
-
-
-class _RecordingBot:
-    def __init__(self):
-        self.sent = []
-
-    async def send_message(self, **kw):
-        self.sent.append(kw)
-        return SimpleNamespace(message_id=1)
 
 
 @pytest.fixture
 def command_env(monkeypatch):
     replies = []
 
+    markups = []
+
     async def fake_reply(message, text, **kw):
         replies.append(text)
+        markups.append(kw.get("reply_markup"))
 
     cwds = {}
     monkeypatch.setattr(
@@ -241,46 +245,54 @@ def command_env(monkeypatch):
         effective_chat=SimpleNamespace(id=-100),
         message=SimpleNamespace(message_thread_id=7),
     )
-    return SimpleNamespace(replies=replies, cwds=cwds, update=update)
+    return SimpleNamespace(replies=replies, markups=markups, cwds=cwds, update=update)
 
 
 async def test_command_without_backlog_replies_in_topic(command_env, tmp_path):
     command_env.cwds[WINDOW_ID] = str(tmp_path)
-    await M.backlog_command(command_env.update, SimpleNamespace(bot=_NoSendBot()))
+    await M.backlog_command(
+        command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
+    )
     assert command_env.replies == ["This project has no backlog."]
 
 
 async def test_command_with_empty_cwd_replies_in_topic(command_env):
     command_env.cwds[WINDOW_ID] = ""
-    await M.backlog_command(command_env.update, SimpleNamespace(bot=_NoSendBot()))
+    await M.backlog_command(
+        command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
+    )
     assert command_env.replies == ["This project has no backlog."]
 
 
 async def test_command_with_relative_cwd_replies_in_topic(command_env, monkeypatch):
     monkeypatch.chdir(SAMPLE / "src")  # "." would find the sample backlog
     command_env.cwds[WINDOW_ID] = "."
-    await M.backlog_command(command_env.update, SimpleNamespace(bot=_NoSendBot()))
+    await M.backlog_command(
+        command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
+    )
     assert command_env.replies == ["This project has no backlog."]
 
 
-async def test_command_with_backlog_sends_private_button(command_env):
+async def test_command_with_backlog_replies_in_topic_with_a_direct_link(command_env):
     command_env.cwds[WINDOW_ID] = str(SAMPLE / "src")
-    bot = _RecordingBot()
-    await M.backlog_command(command_env.update, SimpleNamespace(bot=bot))
-    assert command_env.replies == []
-    [sent] = bot.sent
-    assert sent["chat_id"] == USER_ID
-    assert sent["text"] == "Open the backlog for this session:"
-    [[button]] = sent["reply_markup"].inline_keyboard
-    assert button.text == "Backlog"
-    assert button.web_app.url.startswith("https://miniapp.example/backlog/")
+    await M.backlog_command(
+        command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
+    )
+    assert command_env.replies == [
+        "Backlog of this session (the link works for an hour):"
+    ]
+    [[button]] = command_env.markups[0].inline_keyboard
+    prefix = "https://t.me/testbot?startapp="
+    assert button.text == "Open the backlog" and button.url.startswith(prefix)
+    token = M._launch_codes[button.url[len(prefix) :]][0]
+    assert verify_token(token, bot_token=BOT_TOKEN).window_id == WINDOW_ID
 
 
-def test_button_absent_without_base_url(monkeypatch):
+def test_link_absent_without_base_url(monkeypatch):
     monkeypatch.setattr(
         M, "config", SimpleNamespace(miniapp_base_url="", telegram_bot_token=BOT_TOKEN)
     )
-    assert M.build_backlog_button(WINDOW_ID, USER_ID) is None
+    assert M.build_backlog_link(WINDOW_ID, USER_ID, "testbot") is None
 
 
 def test_register_survives_an_older_core(monkeypatch):
