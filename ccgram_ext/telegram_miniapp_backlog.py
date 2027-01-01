@@ -6,14 +6,16 @@ Telegram opens over the topic itself. A ``web_app`` button would have to go
 to the private chat: the Bot API allows those only there. The bot's Main Mini
 App must be set in BotFather to ``<miniapp base url>/backlog/launch``.
 
-The link carries a short random code, not the signed token: ``startapp``
-takes only letters, digits, ``_`` and ``-``, with a length limit Telegram
-does not document, while the token is about 200 characters with a dot. The
-code maps to the token in memory for the token's lifetime, so a bridge
-restart retires every outstanding link.
+The link carries the signed token itself. ``startapp`` takes at most 512
+characters (Bot API 6.8) from ``A-Z a-z 0-9 _ -``, and the token's two
+base64url parts are exactly that alphabet except for the dot between them:
+the link holds ``base64url(body) + base64url(signature)``, and the dot comes
+back by length on arrival (the HMAC signature covers a fixed number of
+characters). Nothing is held in memory for a link to work, so it stays valid
+for its hour across bridge restarts.
 
 Two routes on the core Mini App server: the launch page carries no project
-data; the data route requires a known code and initData matching the user
+data; the data route requires a valid token and initData matching the user
 the token was minted for, and serves only the backlog found from the
 window's working directory, never a path taken from the request.
 
@@ -26,8 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
-import time
+import re
 from importlib.resources import files
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,7 @@ from backlog_glance.page import render
 from ccgram import session_query, window_query
 from ccgram.config import config
 from ccgram.handlers.messaging_pipeline.message_sender import safe_reply
-from ccgram.miniapp.auth import DEFAULT_TOKEN_TTL, InvalidTokenError, sign_token
+from ccgram.miniapp.auth import InvalidTokenError, sign_token
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
 if TYPE_CHECKING:
@@ -51,22 +52,43 @@ LAUNCH_PATH = "/backlog/launch"
 LAUNCH_API_PREFIX = "/api/backlog/launch/"
 INIT_DATA_HEADER = "X-Telegram-Init-Data"
 TELEGRAM_SCRIPT = '<script src="https://telegram.org/js/telegram-web-app.js"></script>'
+# startapp's length cap, Bot API 6.8.
+STARTAPP_MAX = 512
 NO_BACKLOG = {"backlog": None}
 
 
-# code -> (signed token, expiry as epoch seconds). The expiry only drives the
-# pruning: the token carries its own, which ctx.authorize enforces.
-_launch_codes: dict[str, tuple[str, float]] = {}
+# startapp may not carry a dot: the link holds body and signature
+# concatenated, and the dot comes back at the signature's fixed length.
+# Both are measured from the signer itself, so a core change of algorithm
+# keeps them true. A token with a realistic window id stays near 130
+# characters, far under startapp's cap (STARTAPP_MAX, Bot API 6.8).
+try:
+    _probe = sign_token(bot_token="startapp-probe", window_id="w", user_id=0)
+except InvalidTokenError as exc:
+    raise RuntimeError(
+        f"ccgram-ext backlog: cannot probe the token signer: {exc}"
+    ) from exc
+_SIG_B64_LEN = len(_probe.partition(".")[2])
 
 
-def issue_launch_code(token: str, now: float | None = None) -> str:
-    """Store ``token`` under a new short code and drop the expired ones."""
-    now = time.time() if now is None else now
-    for stale in [c for c, (_, exp) in _launch_codes.items() if exp <= now]:
-        del _launch_codes[stale]
-    code = secrets.token_urlsafe(16)  # 22 characters from A-Z a-z 0-9 _ -
-    _launch_codes[code] = (token, now + DEFAULT_TOKEN_TTL)
-    return code
+def startapp_code(token: str) -> str:
+    """The token as the link carries it: body and signature, no dot."""
+    body, _, sig = token.partition(".")
+    return body + sig
+
+
+if not re.fullmatch(r"[A-Za-z0-9_-]+", startapp_code(_probe)):
+    # A raise, not an assert: it must survive python -O. A core token format
+    # that no longer recodes into startapp's alphabet has to stop the boot,
+    # or every link dies silently on the phone.
+    raise RuntimeError(
+        "ccgram token format no longer fits startapp (dot or foreign alphabet)"
+    )
+
+
+def _token_from_startapp(code: str) -> str:
+    """Reinsert the dot at the fixed signature length."""
+    return f"{code[:-_SIG_B64_LEN]}.{code[-_SIG_B64_LEN:]}"
 
 
 def build_backlog_link(window_id: str, user_id: int, bot_username: str) -> str | None:
@@ -76,7 +98,12 @@ def build_backlog_link(window_id: str, user_id: int, bot_username: str) -> str |
     token = sign_token(
         bot_token=config.telegram_bot_token, window_id=window_id, user_id=user_id
     )
-    return f"https://t.me/{bot_username}?startapp={issue_launch_code(token)}"
+    code = startapp_code(token)
+    # Telegram refuses the whole button past startapp's cap; a mint that
+    # outgrows it must fail here, loudly, not at send time.
+    if len(code) > STARTAPP_MAX:
+        raise RuntimeError(f"backlog startapp code too long: {len(code)}")
+    return f"https://t.me/{bot_username}?startapp={code}"
 
 
 def _servable(cwd: str | None) -> str | None:
@@ -116,7 +143,7 @@ async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await safe_reply(message, "This project has no backlog.")
         return
 
-    # Last, so a link code is minted only for a reply that carries it.
+    # Last, so a token is minted only for a reply that carries it.
     link = build_backlog_link(window_id, user.id, context.bot.username)
     if link is None:
         await safe_reply(message, "❌ The Mini App backlog is disabled.")
@@ -125,7 +152,7 @@ async def backlog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     button = InlineKeyboardButton("Open the backlog", url=link)
     await safe_reply(
         message,
-        "Backlog of this session (the link works for an hour):",
+        "Backlog of this session (the link works for an hour, bridge restarts included):",
         reply_markup=InlineKeyboardMarkup([[button]]),
     )
 
@@ -160,12 +187,10 @@ def register_routes(app: web.Application, ctx: MiniappContext) -> None:
         )
 
     async def data(request: web.Request) -> web.Response:
-        entry = _launch_codes.get(request.match_info["code"])
-        if entry is None:
-            return web.Response(status=403, text="invalid or expired link")
         try:
             payload = ctx.authorize(
-                entry[0], request.headers.get(INIT_DATA_HEADER) or None
+                _token_from_startapp(request.match_info["code"]),
+                request.headers.get(INIT_DATA_HEADER) or None,
             )
         except InvalidTokenError:
             return web.Response(status=403, text="invalid or expired link")

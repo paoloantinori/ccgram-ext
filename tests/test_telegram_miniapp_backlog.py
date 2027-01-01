@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.util
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,12 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from ccgram.extensions import MiniappContext
-from ccgram.miniapp.auth import authorize_api_request, sign_token, verify_token
+from ccgram.miniapp.auth import (
+    DEFAULT_TOKEN_TTL,
+    authorize_api_request,
+    sign_token,
+    verify_token,
+)
 from telegram.ext import CommandHandler
 
 import ccgram_ext
@@ -22,6 +28,8 @@ import ccgram_ext.telegram_miniapp_backlog as M
 BOT_TOKEN = "123456:TEST-bot-token-for-miniapp"
 WINDOW_ID = "@1"
 USER_ID = 42
+REALISTIC_WINDOW_ID = "term_664043302bd6932"
+STARTAPP_PREFIX = "https://t.me/testbot?startapp="
 SAMPLE = Path(__file__).parent / "fixtures" / "sample"
 
 
@@ -54,8 +62,19 @@ class _RecordingLogger:
 
 
 def api(token):
-    """Data address of a launch link minted for ``token``."""
-    return M.LAUNCH_API_PREFIX + M.issue_launch_code(token)
+    """Data address the adapter builds from a launch link carrying ``token``."""
+    return M.LAUNCH_API_PREFIX + M.startapp_code(token)
+
+
+def make_ctx(cwds):
+    """A MiniappContext over the real verifiers, as the bridge builds one."""
+    return MiniappContext(
+        verify_token=lambda t: verify_token(t, bot_token=BOT_TOKEN),
+        authorize=lambda t, i: authorize_api_request(
+            bot_token=BOT_TOKEN, token=t, init_data=i
+        ),
+        window_cwd=cwds.get,
+    )
 
 
 @pytest.fixture
@@ -88,15 +107,8 @@ def cwd_is(cwds):
 
 @pytest.fixture
 async def client(cwds):
-    ctx = MiniappContext(
-        verify_token=lambda t: verify_token(t, bot_token=BOT_TOKEN),
-        authorize=lambda t, i: authorize_api_request(
-            bot_token=BOT_TOKEN, token=t, init_data=i
-        ),
-        window_cwd=cwds.get,
-    )
     app = web.Application()
-    M.register_routes(app, ctx)
+    M.register_routes(app, make_ctx(cwds))
     async with TestClient(TestServer(app)) as c:
         yield c
 
@@ -123,18 +135,55 @@ async def test_data_unknown_or_empty_code_403(client, init_data, cwd_is, code):
 async def test_data_expired_link_403(client, token, init_data, cwd_is, monkeypatch):
     cwd_is(SAMPLE)
     url = api(token)
-    later = time.time() + M.DEFAULT_TOKEN_TTL + 1
-    monkeypatch.setattr(M.time, "time", lambda: later)
+    later = time.time() + DEFAULT_TOKEN_TTL + 1
+    monkeypatch.setattr(time, "time", lambda: later)
     r = await client.get(url, headers={"X-Telegram-Init-Data": init_data})
     assert r.status == 403
 
 
-def test_launch_code_fits_startapp_and_expired_ones_are_dropped():
-    old = M.issue_launch_code("t-old", now=0)
-    new = M.issue_launch_code("t-new", now=M.DEFAULT_TOKEN_TTL + 1)
-    assert len(new) <= 64 and all(c.isalnum() or c in "_-" for c in new)
-    assert old not in M._launch_codes
-    assert M._launch_codes[new][0] == "t-new"
+def test_startapp_code_fits_startapp_and_round_trips():
+    token = sign_token(
+        bot_token=BOT_TOKEN, window_id=REALISTIC_WINDOW_ID, user_id=USER_ID
+    )
+    code = M.startapp_code(token)
+    # startapp takes at most 512 characters (Bot API 6.8), A-Z a-z 0-9 _ - only.
+    assert len(code) < 512
+    assert all(c.isalnum() or c in "_-" for c in code)
+    assert "." not in code
+    payload = verify_token(M._token_from_startapp(code), bot_token=BOT_TOKEN)
+    assert payload.window_id == REALISTIC_WINDOW_ID
+    assert payload.user_id == USER_ID
+
+
+async def test_link_outlives_a_bridge_restart(command_env, init_data):
+    """A link minted before a restart opens the page after it.
+
+    A restarted process builds a fresh module object with empty state and a
+    fresh context: the link is minted under the live module, then served by
+    a second copy of the module loaded under a sibling name (its package
+    still resolves, so the adapter asset loads) with nothing carried across.
+    """
+    command_env.cwds[WINDOW_ID] = str(SAMPLE / "src")
+    await M.backlog_command(
+        command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
+    )
+    [[button]] = command_env.markups[0].inline_keyboard
+    code = button.url.removeprefix(STARTAPP_PREFIX)
+
+    spec = importlib.util.spec_from_file_location(
+        "ccgram_ext.telegram_miniapp_backlog_restart", M.__file__
+    )
+    assert spec is not None and spec.loader is not None
+    restarted = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(restarted)
+    fresh_app = web.Application()
+    restarted.register_routes(fresh_app, make_ctx({WINDOW_ID: str(SAMPLE / "src")}))
+    async with TestClient(TestServer(fresh_app)) as fresh:
+        r = await fresh.get(
+            restarted.LAUNCH_API_PREFIX + code,
+            headers={M.INIT_DATA_HEADER: init_data},
+        )
+        assert r.status == 200 and (await r.json())["project_name"] == "sample"
 
 
 async def test_data_requires_init_data(client, token, cwd_is):
@@ -279,13 +328,15 @@ async def test_command_with_backlog_replies_in_topic_with_a_direct_link(command_
         command_env.update, SimpleNamespace(bot=SimpleNamespace(username="testbot"))
     )
     assert command_env.replies == [
-        "Backlog of this session (the link works for an hour):"
+        "Backlog of this session (the link works for an hour, bridge restarts included):"
     ]
     [[button]] = command_env.markups[0].inline_keyboard
-    prefix = "https://t.me/testbot?startapp="
-    assert button.text == "Open the backlog" and button.url.startswith(prefix)
-    token = M._launch_codes[button.url[len(prefix) :]][0]
-    assert verify_token(token, bot_token=BOT_TOKEN).window_id == WINDOW_ID
+    assert button.text == "Open the backlog" and button.url.startswith(STARTAPP_PREFIX)
+    payload = verify_token(
+        M._token_from_startapp(button.url.removeprefix(STARTAPP_PREFIX)),
+        bot_token=BOT_TOKEN,
+    )
+    assert payload.window_id == WINDOW_ID and payload.user_id == USER_ID
 
 
 def test_link_absent_without_base_url(monkeypatch):
@@ -293,6 +344,14 @@ def test_link_absent_without_base_url(monkeypatch):
         M, "config", SimpleNamespace(miniapp_base_url="", telegram_bot_token=BOT_TOKEN)
     )
     assert M.build_backlog_link(WINDOW_ID, USER_ID, "testbot") is None
+
+
+def test_link_refuses_a_code_past_the_startapp_cap(monkeypatch):
+    monkeypatch.setattr(
+        M, "config", SimpleNamespace(miniapp_base_url="x", telegram_bot_token=BOT_TOKEN)
+    )
+    with pytest.raises(RuntimeError, match="too long"):
+        M.build_backlog_link("x" * 2000, USER_ID, "testbot")
 
 
 def test_register_survives_an_older_core(monkeypatch):
